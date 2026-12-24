@@ -18,7 +18,6 @@ import java.io.IOException
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
-import java.util.zip.ZipFile
 
 class MlKitTranslatorBridge(private val context: Context) {
     init {
@@ -203,28 +202,6 @@ class MlKitTranslatorBridge(private val context: Context) {
     private fun finishDownload(tag: String, success: Boolean, error: String?) {
         val waiting = synchronized(downloads) { downloads.remove(tag) }
         waiting?.forEach { it.onComplete(success, error) }
-    }
-
-    /** Installs all files of [zip] or none. ZipFile refuses an incomplete file, which a stream can take for a whole one. */
-    private fun installModel(zip: File, staging: File, targetDir: File) {
-        try {
-            staging.deleteRecursively()
-            staging.mkdirs()
-            ZipFile(zip).use { zipFile ->
-                for (entry in zipFile.entries()) {
-                    val name = entry.name.substringAfterLast("/")
-                    if (entry.isDirectory || name.isEmpty() || name == "..") continue
-                    zipFile.getInputStream(entry).use { input -> FileOutputStream(File(staging, name)).use { input.copyTo(it) } }
-                }
-            }
-            if (staging.listFiles().isNullOrEmpty()) throw IOException("no files in the model zip")
-            targetDir.mkdirs()
-            val versionDir = File(targetDir, "0") // where ML Kit looks for the files
-            versionDir.deleteRecursively()
-            if (!staging.renameTo(versionDir)) throw IOException("could not install the model")
-        } finally {
-            staging.deleteRecursively()
-        }
     }
 
     fun deleteModel(langCode: String): Boolean {
