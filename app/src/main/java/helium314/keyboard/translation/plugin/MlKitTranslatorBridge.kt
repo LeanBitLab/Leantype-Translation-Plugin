@@ -14,19 +14,13 @@ import com.google.mlkit.nl.translate.Translator
 import com.google.mlkit.nl.translate.TranslatorOptions
 import java.io.File
 import java.io.FileOutputStream
-import java.io.InputStream
-import java.io.OutputStream
-import java.net.HttpURLConnection
-import java.net.URL
+import java.io.IOException
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
-import java.util.zip.ZipInputStream
+import java.util.zip.ZipFile
 
 class MlKitTranslatorBridge(private val context: Context) {
-    private val modelReady = ConcurrentHashMap<String, Boolean>()
-    private val downloading = ConcurrentHashMap<String, AtomicBoolean>()
-
     init {
         loadNativeLibrary(context)
         ensureMlKitInitialized(context)
@@ -84,6 +78,8 @@ class MlKitTranslatorBridge(private val context: Context) {
         val tgtMl = TranslateLanguage.fromLanguageTag(targetTag) ?: return null
 
         if (!isReady(srcMl, tgtMl)) {
+            if (synchronized(downloads) { srcMl in downloads || tgtMl in downloads })
+                throw IOException("The model is still downloading. Please try again later.")
             ensureModelsDownload(srcMl, tgtMl)
             return null
         }
@@ -105,7 +101,8 @@ class MlKitTranslatorBridge(private val context: Context) {
             Tasks.await(translator.translate(text), 15, TimeUnit.SECONDS)
         } catch (e: Throwable) {
             Log.e(TAG, "ML Kit translation execution error: ${e.message}", e)
-            null
+            val cause = e.cause ?: e
+            throw IOException("Translation failed: ${cause.message ?: cause.javaClass.simpleName}", e)
         }
     }
 
@@ -129,6 +126,14 @@ class MlKitTranslatorBridge(private val context: Context) {
             listener.onComplete(true, null)
             return
         }
+        synchronized(downloads) {
+            val waiting = downloads[tag]
+            if (waiting != null) { // already running, maybe started before the dialog was closed
+                waiting.add(listener)
+                return
+            }
+            downloads[tag] = mutableListOf(listener)
+        }
 
         Thread {
             try {
@@ -139,8 +144,8 @@ class MlKitTranslatorBridge(private val context: Context) {
                     if (normalized == "en") "en" else "en_$normalized"
                 }
 
-                val targetDir = File(context.noBackupFilesDir ?: context.filesDir, "com.google.mlkit.translate.models/$modelName")
-                targetDir.mkdirs()
+                val baseDir = context.noBackupFilesDir ?: context.filesDir
+                val targetDir = File(baseDir, "com.google.mlkit.translate.models/$modelName")
 
                 val urls = listOf(
                     "https://dl.google.com/translate/offline/v5/high/r29/$modelName.zip",
@@ -160,26 +165,13 @@ class MlKitTranslatorBridge(private val context: Context) {
                         conn.instanceFollowRedirects = true
 
                         if (conn.responseCode == java.net.HttpURLConnection.HTTP_OK) {
-                            val zipIn = java.util.zip.ZipInputStream(conn.inputStream.buffered())
-                            var entry = zipIn.nextEntry
-                            while (entry != null) {
-                                val entryName = entry.name
-                                val relPath = if (entryName.contains("/")) entryName.substringAfter("/") else entryName
-                                if (relPath.isNotEmpty()) {
-                                    val outFile = File(targetDir, relPath)
-                                    if (entry.isDirectory) {
-                                        outFile.mkdirs()
-                                    } else {
-                                        outFile.parentFile?.mkdirs()
-                                        java.io.FileOutputStream(outFile).use { out ->
-                                            zipIn.copyTo(out)
-                                        }
-                                    }
-                                }
-                                zipIn.closeEntry()
-                                entry = zipIn.nextEntry
+                            val zip = File.createTempFile("translation_model", ".zip", context.cacheDir)
+                            try {
+                                conn.inputStream.use { input -> FileOutputStream(zip).use { input.copyTo(it) } }
+                                installModel(zip, File(baseDir, "translation_download_$modelName"), targetDir)
+                            } finally {
+                                zip.delete()
                             }
-                            zipIn.close()
                             downloaded = true
                             break
                         } else {
@@ -194,18 +186,45 @@ class MlKitTranslatorBridge(private val context: Context) {
                 if (downloaded) {
                     modelReady[tag] = true
                     Log.i(TAG, "Direct ML Kit model download & extraction succeeded for $tag in $targetDir")
-                    listener.onComplete(true, null)
+                    finishDownload(tag, true, null)
                 } else {
                     val errMsg = lastErr?.message ?: "Download failed for all CDN endpoints"
                     Log.e(TAG, "All download attempts failed for $tag: $errMsg")
-                    listener.onComplete(false, errMsg)
+                    finishDownload(tag, false, errMsg)
                 }
             } catch (e: Throwable) {
                 val errMsg = "${e::class.java.simpleName}: ${e.message ?: "Unknown error"}"
                 Log.e(TAG, "Direct model download failed for $tag", e)
-                listener.onComplete(false, errMsg)
+                finishDownload(tag, false, errMsg)
             }
         }.start()
+    }
+
+    private fun finishDownload(tag: String, success: Boolean, error: String?) {
+        val waiting = synchronized(downloads) { downloads.remove(tag) }
+        waiting?.forEach { it.onComplete(success, error) }
+    }
+
+    /** Installs all files of [zip] or none. ZipFile refuses an incomplete file, which a stream can take for a whole one. */
+    private fun installModel(zip: File, staging: File, targetDir: File) {
+        try {
+            staging.deleteRecursively()
+            staging.mkdirs()
+            ZipFile(zip).use { zipFile ->
+                for (entry in zipFile.entries()) {
+                    val name = entry.name.substringAfterLast("/")
+                    if (entry.isDirectory || name.isEmpty() || name == "..") continue
+                    zipFile.getInputStream(entry).use { input -> FileOutputStream(File(staging, name)).use { input.copyTo(it) } }
+                }
+            }
+            if (staging.listFiles().isNullOrEmpty()) throw IOException("no files in the model zip")
+            targetDir.mkdirs()
+            val versionDir = File(targetDir, "0") // where ML Kit looks for the files
+            versionDir.deleteRecursively()
+            if (!staging.renameTo(versionDir)) throw IOException("could not install the model")
+        } finally {
+            staging.deleteRecursively()
+        }
     }
 
     fun deleteModel(langCode: String): Boolean {
@@ -356,10 +375,15 @@ class MlKitTranslatorBridge(private val context: Context) {
             translators.evictAll()
         }
         modelReady.clear()
-        downloading.clear()
     }
 
     companion object {
         private const val TAG = "MlKitTranslatorBridge"
+
+        // shared by all instances: a download goes on when the app replaces the bridge
+        private val modelReady = ConcurrentHashMap<String, Boolean>()
+        private val downloading = ConcurrentHashMap<String, AtomicBoolean>()
+        /** the listeners of each running download, by language */
+        private val downloads = HashMap<String, MutableList<helium314.keyboard.latin.translation.TranslationModelDownloadListener>>()
     }
 }
